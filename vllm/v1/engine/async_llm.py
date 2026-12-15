@@ -43,6 +43,10 @@ from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.dp_manager import create_dp_lora_manager
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.gpu_ipc_memory import (
+    MultiModalGPURequestLease,
+    pop_mm_gpu_request_lease,
+)
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
@@ -499,6 +503,10 @@ class AsyncLLM(EngineClient):
                 kv_hints,
             )
 
+        # Frontend GPU memory of GPU-resident multimodal inputs, held until the
+        # request finishes. Released on garbage collection if never registered.
+        mm_gpu_lease = pop_mm_gpu_request_lease(prompt)
+
         # Convert Input --> Request.
         if isinstance(prompt, EngineCoreRequest):
             logger.warning_once(
@@ -578,7 +586,9 @@ class AsyncLLM(EngineClient):
         params = request.params
 
         if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
+            await self._add_request(
+                request, prompt_text, None, 0, queue, mm_gpu_lease=mm_gpu_lease
+            )
             return queue
 
         parent_params = params
@@ -598,7 +608,12 @@ class AsyncLLM(EngineClient):
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(
-                    child_request, prompt_text, parent_request, idx, queue
+                    child_request,
+                    prompt_text,
+                    parent_request,
+                    idx,
+                    queue,
+                    mm_gpu_lease=mm_gpu_lease,
                 )
 
             for child_request in child_requests:
@@ -617,6 +632,7 @@ class AsyncLLM(EngineClient):
         parent_req: ParentRequest | None,
         index: int,
         queue: RequestOutputCollector,
+        mm_gpu_lease: MultiModalGPURequestLease | None = None,
     ):
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
@@ -624,7 +640,9 @@ class AsyncLLM(EngineClient):
             self.check_admission(request_id=request.request_id)
 
         # Register locally before the first await so concurrent tasks see this request.
-        self.output_processor.add_request(request, prompt, parent_req, index, queue)
+        self.output_processor.add_request(
+            request, prompt, parent_req, index, queue, mm_gpu_lease=mm_gpu_lease
+        )
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)

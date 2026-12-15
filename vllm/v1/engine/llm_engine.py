@@ -25,6 +25,7 @@ from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.gpu_ipc_memory import pop_mm_gpu_request_lease
 from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import renderer_from_config
@@ -262,6 +263,10 @@ class LLMEngine:
         if not isinstance(request_id, str):
             raise TypeError(f"request_id must be a string, got {type(request_id)}")
 
+        # Frontend GPU memory of GPU-resident multimodal inputs, held until the
+        # request finishes. Released on garbage collection if never registered.
+        mm_gpu_lease = pop_mm_gpu_request_lease(prompt)
+
         # Process raw inputs into the request.
         if isinstance(prompt, EngineCoreRequest):
             logger.warning_once(
@@ -326,7 +331,9 @@ class LLMEngine:
 
         if n == 1:
             # Make a new RequestState and queue.
-            self.output_processor.add_request(request, prompt_text, None, 0)
+            self.output_processor.add_request(
+                request, prompt_text, None, 0, mm_gpu_lease=mm_gpu_lease
+            )
             # Add the request to EngineCore.
             self.engine_core.add_request(request)
             return req_id
@@ -341,7 +348,7 @@ class LLMEngine:
 
             # Make a new RequestState and queue.
             self.output_processor.add_request(
-                child_request, prompt_text, parent_req, idx
+                child_request, prompt_text, parent_req, idx, mm_gpu_lease=mm_gpu_lease
             )
             # Add the request to EngineCore.
             self.engine_core.add_request(child_request)

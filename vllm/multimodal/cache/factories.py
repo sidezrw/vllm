@@ -4,6 +4,7 @@ from multiprocessing.synchronize import Lock as LockType
 from typing import Literal
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 
 from .base import (
     BaseMultiModalProcessorCache,
@@ -19,6 +20,8 @@ from .shm import (
     ShmObjectStoreSenderCache,
 )
 
+logger = init_logger(__name__)
+
 
 def _get_cache_type(
     vllm_config: VllmConfig,
@@ -30,6 +33,16 @@ def _get_cache_type(
     # Check if the cache is disabled.
     mm_config = model_config.get_multimodal_config()
     if mm_config.mm_processor_cache_gb <= 0:
+        return None
+
+    # GPU-resident video items hold CUDA memory that is leased per request
+    # (see vllm.multimodal.gpu_ipc_memory); a cache would keep it alive past
+    # the lease, outside the frontend GPU budget.
+    if mm_config.keeps_gpu_video_frames():
+        logger.info_once(
+            "Disabling the multi-modal processor cache because "
+            "media_io_kwargs['video']['keep_gpu_frames'] is enabled."
+        )
         return None
 
     # Check if IPC caching is supported.

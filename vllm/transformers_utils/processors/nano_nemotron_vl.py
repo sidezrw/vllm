@@ -1193,7 +1193,7 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
             for video in videos
         ]
 
-    def _video_frame_size(self, video: npt.NDArray) -> tuple[int, int]:
+    def _video_frame_size(self, video: npt.NDArray | torch.Tensor) -> tuple[int, int]:
         """Target (height, width) of the frames, as in `video_to_pixel_values`."""
         if self.video_target_num_patches is None:
             return self.image_size, self.image_size
@@ -1219,9 +1219,14 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         video_metadata_lst = [v[1] for v in videos]
 
         if self.device_resize:
-            # The model resizes the decoded frames on its device.
+            # The model resizes the decoded frames on its device. Frames already
+            # decoded on the GPU (keep_gpu_frames) go to it as they are, over
+            # CUDA IPC, so they never visit the host.
             pixel_values_lst_video = [
-                torch.from_numpy(np.ascontiguousarray(video)) for video in videos_lst
+                video.contiguous()
+                if isinstance(video, torch.Tensor)
+                else torch.from_numpy(np.ascontiguousarray(video))
+                for video in videos_lst
             ]
             frame_sizes = [self._video_frame_size(video) for video in videos_lst]
         else:

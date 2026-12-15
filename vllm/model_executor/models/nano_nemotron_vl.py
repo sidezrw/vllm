@@ -415,8 +415,10 @@ class NanoNemotronVLMultiModalProcessor(
     def _get_video_fields_config(self, hf_inputs: BatchFeature):
         return dict(
             pixel_values_flat_video=MultiModalFieldConfig.batched("video"),
+            # GPU-resident frames (keep_gpu_frames) arrive on the device over
+            # CUDA IPC and stay there; host frames are uploaded by the model.
             pixel_values_raw_video=MultiModalFieldConfig.batched(
-                "video", keep_on_cpu=True
+                "video", keep_on_cpu=True, keep_device_tensors=True
             ),
             video_frame_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
             video_num_patches=MultiModalFieldConfig.batched("video", keep_on_cpu=True),

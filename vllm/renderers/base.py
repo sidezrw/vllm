@@ -39,7 +39,14 @@ from vllm.multimodal.cache import (
     processor_cache_from_config,
     processor_only_cache_from_config,
 )
-from vllm.multimodal.gpu_ipc_memory import maybe_init_mm_gpu_ipc_pool
+from vllm.multimodal.gpu_ipc_memory import (
+    MM_GPU_REQUEST_LEASE_KEY,
+    MultiModalGPURequestLease,
+    iter_cuda_tensors,
+    maybe_init_mm_gpu_ipc_pool,
+    take_gpu_frames_lease,
+    unique_cuda_storage_bytes,
+)
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -1150,6 +1157,36 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return mm_uuid_items
 
+    @staticmethod
+    def _attach_mm_gpu_request_lease(
+        mm_data_items: MultiModalDataItems,
+        mm_inputs: "MultiModalInput",
+    ) -> None:
+        """Turn the leases of a request's GPU-resident frames into one lease
+        for the CUDA tensors its processed inputs hold, kept by the request
+        until it finishes (see `vllm.multimodal.gpu_ipc_memory`)."""
+        frame_leases = [
+            lease
+            for tensor in iter_cuda_tensors(mm_data_items)
+            if (lease := take_gpu_frames_lease(tensor)) is not None
+        ]
+        if not frame_leases:
+            return
+
+        lease, *others = frame_leases
+        for other in others:
+            lease.absorb(other)
+        output_tensors = list(iter_cuda_tensors(mm_inputs["mm_kwargs"]))
+        output_bytes = unique_cuda_storage_bytes(output_tensors)
+        if output_bytes == 0:
+            # Processed on the host: the frames are freed with the request data.
+            lease.release()
+            return
+        lease.resize(output_bytes)
+        mm_inputs[MM_GPU_REQUEST_LEASE_KEY] = MultiModalGPURequestLease(
+            lease, output_tensors
+        )
+
     def _process_multimodal(
         self,
         prompt: list[int],
@@ -1188,6 +1225,12 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+
+        if (
+            self.model_config.multimodal_config is not None
+            and self.model_config.multimodal_config.keeps_gpu_video_frames()
+        ):
+            self._attach_mm_gpu_request_lease(mm_data_items, mm_inputs)
 
         if skip_mm_cache:
             mm_inputs["skip_mm_cache"] = True

@@ -217,6 +217,7 @@ def test_decode_video_imports_only_selected_backend(
                 "max_width": 3840,
                 "max_height": 2160,
                 "keyframe_sampling": "nearest",
+                "keep_gpu_frames": False,
             },
         ),
     ],

@@ -6,7 +6,7 @@ import threading
 import warnings
 from contextlib import contextmanager, suppress
 from functools import lru_cache
-from typing import Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -21,6 +21,9 @@ from .base import (
     charge_sampled_frames,
     check_frame_pixel_limit,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 logger = init_logger(__name__)
 
@@ -41,12 +44,15 @@ def decode_pynvvideocodec(
     max_width: int | None = None,
     max_height: int | None = None,
     keyframe_sampling: str | None = None,
-) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+    keep_gpu_frames: bool = False,
+) -> tuple["npt.NDArray | torch.Tensor", VideoSourceMetadata, list[int], list[int]]:
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
     )
     if keyframe_sampling not in (None, "nearest"):
         raise ValueError("keyframe_sampling must be None or 'nearest'")
+    if not isinstance(keep_gpu_frames, bool):
+        raise ValueError("keep_gpu_frames must be a boolean")
     PyNvVideoCodecVideoBackendMixin._configure_decoder_slots(hw_decoders)
     return PyNvVideoCodecVideoBackendMixin.decode_frames_pynvvideocodec(
         loader_cls,
@@ -55,6 +61,7 @@ def decode_pynvvideocodec(
         max_width=max_width,
         max_height=max_height,
         keyframe_sampling=keyframe_sampling,
+        keep_gpu_frames=keep_gpu_frames,
         **sampling_kwargs,
     )
 
@@ -546,10 +553,47 @@ class PyNvVideoCodecVideoBackendMixin:
         max_width: int,
         max_height: int,
     ) -> npt.NDArray:
+        frames = cls._decode_frames(
+            data, frame_idx, nvc, max_width, max_height, to_device=False
+        )
+        if frames is None:
+            return np.empty((0,), dtype=np.uint8)
+        return frames.numpy()
+
+    @classmethod
+    def _decode_to_device(
+        cls,
+        data: bytes,
+        frame_idx: list[int],
+        nvc,
+        max_width: int,
+        max_height: int,
+    ) -> "torch.Tensor | None":
+        """Decode into a CUDA uint8 NHWC tensor that stays on the device.
+
+        Returns `None` if no frame was decoded.
+        """
+        return cls._decode_frames(
+            data, frame_idx, nvc, max_width, max_height, to_device=True
+        )
+
+    @classmethod
+    def _decode_frames(
+        cls,
+        data: bytes,
+        frame_idx: list[int],
+        nvc,
+        max_width: int,
+        max_height: int,
+        *,
+        to_device: bool,
+    ) -> "torch.Tensor | None":
+        """Decode `frame_idx` into pinned host memory, or into device memory
+        when `to_device` is set. Returns `None` if no frame was decoded."""
         import torch
 
         if not frame_idx:
-            return np.empty((0,), dtype=np.uint8)
+            return None
 
         with cls._borrow_decoder_slot() as decoder_slot:
             stream = decoder_slot.stream
@@ -596,11 +640,14 @@ class PyNvVideoCodecVideoBackendMixin:
                             f"{tuple(device_frames.shape)}"
                         )
                     if host_frames is None:
+                        # With to_device, the frames stay on the decoder's
+                        # device: the buffer is allocated on the decoder slot's
+                        # stream, which is synchronized after every chunk.
                         host_frames = torch.empty(
                             (len(frame_idx), *device_frames.shape[1:]),
                             dtype=device_frames.dtype,
-                            device="cpu",
-                            pin_memory=True,
+                            device=device_frames.device if to_device else "cpu",
+                            pin_memory=not to_device,
                         )
                     elif tuple(device_frames.shape[1:]) != tuple(host_frames.shape[1:]):
                         raise ValueError(
@@ -624,9 +671,62 @@ class PyNvVideoCodecVideoBackendMixin:
                         len(frame_idx),
                         decoded_count,
                     )
-                if host_frames is None:
-                    return np.empty((0,), dtype=np.uint8)
-                return host_frames[:decoded_count].numpy()
+                if host_frames is None or decoded_count == 0:
+                    return None
+                if decoded_count == len(frame_idx):
+                    return host_frames
+                return host_frames[:decoded_count]
+
+    @classmethod
+    def _decode_gpu_resident(
+        cls,
+        data: bytes,
+        frame_idx: list[int],
+        nvc,
+        max_width: int,
+        max_height: int,
+        *,
+        frame_bytes: int,
+    ) -> "torch.Tensor":
+        """Decode into device memory leased from the multimodal GPU pool.
+
+        The lease covers the output and the transient batch buffers while
+        decoding, is then shrunk to the output's storage, and stays attached
+        to the returned frames until the renderer claims it.
+        """
+        import torch
+
+        from vllm.multimodal.gpu_ipc_memory import (
+            attach_gpu_frames_lease,
+            get_mm_gpu_ipc_pool,
+        )
+
+        pool = get_mm_gpu_ipc_pool()
+        if pool is None:
+            raise RuntimeError(
+                "keep_gpu_frames requires a positive --mm-ipc-gpu-memory-gb to "
+                "initialize the frontend multimodal GPU memory pool."
+            )
+        device = torch.device("cuda", cls._DEVICE_INDEX)
+        if not frame_idx:
+            return torch.empty((0, 0, 0, 3), dtype=torch.uint8, device=device)
+
+        # Live at once: the output, plus (see _PYNVVC_LEASE_MULTIPLIER) up to
+        # two more batch-sized buffers while a batch is converted and copied.
+        batch_frames = min(len(frame_idx), PYNVVIDEOCODEC_DECODE_BATCH_SIZE)
+        transient_bytes = (_PYNVVC_LEASE_MULTIPLIER - 1) * batch_frames * frame_bytes
+        lease = pool.acquire(len(frame_idx) * frame_bytes + transient_bytes)
+        try:
+            frames = cls._decode_to_device(data, frame_idx, nvc, max_width, max_height)
+            if frames is None:
+                lease.release()
+                return torch.empty((0, 0, 0, 3), dtype=torch.uint8, device=device)
+            lease.resize(frames.untyped_storage().nbytes())
+        except BaseException:
+            lease.release()
+            raise
+        attach_gpu_frames_lease(frames, lease)
+        return frames
 
     @classmethod
     def decode_frames_pynvvideocodec(
@@ -638,8 +738,9 @@ class PyNvVideoCodecVideoBackendMixin:
         max_height: int | None = None,
         *,
         keyframe_sampling: str | None = None,
+        keep_gpu_frames: bool = False,
         **kwargs,
-    ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+    ) -> tuple["npt.NDArray | torch.Tensor", VideoSourceMetadata, list[int], list[int]]:
         import PyNvVideoCodec as nvc
 
         from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
@@ -679,7 +780,16 @@ class PyNvVideoCodecVideoBackendMixin:
         charge_sampled_frames(len(frame_idx), gpu_source.width, gpu_source.height)
         raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
         pool = get_mm_gpu_ipc_pool()
-        if pool is None or raw_frame_bytes == 0:
+        if keep_gpu_frames:
+            frames = cls._decode_gpu_resident(
+                data,
+                frame_idx,
+                nvc,
+                decoder_max_width,
+                decoder_max_height,
+                frame_bytes=gpu_source.height * gpu_source.width * 3,
+            )
+        elif pool is None or raw_frame_bytes == 0:
             frames = cls._decode_to_pinned_host(
                 data,
                 frame_idx,

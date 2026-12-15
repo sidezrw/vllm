@@ -306,6 +306,9 @@ class MsgpackEncoder:
         # We just need to copy all of the field values in order
         # which will be then used to reconstruct the field.
         factory_kw = {f.name: getattr(field, f.name) for f in dataclasses.fields(field)}
+        # Rarely set; leave the default off the wire.
+        if not factory_kw.get("keep_device_tensors", True):
+            del factory_kw["keep_device_tensors"]
         return name, factory_kw
 
 

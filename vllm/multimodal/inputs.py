@@ -469,6 +469,13 @@ class BaseMultiModalField(ABC):
     is called to batch the data.
     """
 
+    keep_device_tensors: bool = False
+    """
+    With `keep_on_cpu`, leave data that already lives on an accelerator where it
+    is instead of copying it to the CPU, e.g. GPU-resident video frames received
+    over `torch_shm` CUDA IPC that the model resizes on its device.
+    """
+
     def _field_factory(self):
         f = partial(MultiModalFieldElem, field=self)
 
@@ -517,14 +524,19 @@ class BaseMultiModalField(ABC):
         if len(set(field_types)) > 1:
             raise ValueError(f"Cannot merge different {field_types=}")
 
+        batch = [elem.data for elem in elems]
         if device is not None and self.keep_on_cpu:
-            device = "cpu"
+            # Device data stays put unless it has to share a batch with host data.
+            all_on_device = self.keep_device_tensors and not any(
+                isinstance(x, torch.Tensor) and x.is_cpu
+                for x in json_iter_leaves(batch)
+            )
+            device = None if all_on_device else "cpu"
         if pin_memory and self.keep_on_cpu:
             pin_memory = False
         if device == "cpu" or device == torch.device("cpu"):
             pin_memory = False
 
-        batch = [elem.data for elem in elems]
         if pin_memory and not _nested_tensors_are_cpu(batch):
             # Data already sits on an accelerator (e.g. a device-side HF
             # processor handed it over by IPC). Pinning is a host-memory
@@ -702,7 +714,12 @@ class MultiModalSharedField(BaseMultiModalField):
 @dataclass(frozen=True, slots=True)
 class MultiModalFieldConfig:
     @staticmethod
-    def batched(modality: str, *, keep_on_cpu: bool = False):
+    def batched(
+        modality: str,
+        *,
+        keep_on_cpu: bool = False,
+        keep_device_tensors: bool = False,
+    ):
         """Defines a field where an element in the batch is obtained by
         indexing into the first dimension of the underlying data.
 
@@ -710,6 +727,8 @@ class MultiModalFieldConfig:
             modality: The modality of the multi-modal item that uses this
                 keyword argument.
             keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
+            keep_device_tensors: With `keep_on_cpu`, leave data that is already
+                on an accelerator there instead of copying it to the CPU.
 
         Example:
         ```
@@ -726,7 +745,10 @@ class MultiModalFieldConfig:
 
         """
         return MultiModalFieldConfig(
-            field=MultiModalBatchedField(keep_on_cpu=keep_on_cpu),
+            field=MultiModalBatchedField(
+                keep_on_cpu=keep_on_cpu,
+                keep_device_tensors=keep_device_tensors,
+            ),
             modality=modality,
         )
 
@@ -737,6 +759,7 @@ class MultiModalFieldConfig:
         dim: int = 0,
         *,
         keep_on_cpu: bool = False,
+        keep_device_tensors: bool = False,
     ):
         """Defines a field where an element in the batch is obtained by
         slicing along the first dimension of the underlying data.
@@ -749,6 +772,8 @@ class MultiModalFieldConfig:
                 to it.
             dim: The dimension to extract data, default to 0.
             keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
+            keep_device_tensors: With `keep_on_cpu`, leave data that is already
+                on an accelerator there instead of copying it to the CPU.
 
         Example:
         ```
@@ -787,6 +812,7 @@ class MultiModalFieldConfig:
                 slices=slices,
                 dim=dim,
                 keep_on_cpu=keep_on_cpu,
+                keep_device_tensors=keep_device_tensors,
             ),
             modality=modality,
         )
@@ -798,6 +824,7 @@ class MultiModalFieldConfig:
         dim: int = 0,
         *,
         keep_on_cpu: bool = False,
+        keep_device_tensors: bool = False,
     ):
         """Defines a field where an element in the batch is obtained by
         slicing along the first dimension of the underlying data.
@@ -809,6 +836,8 @@ class MultiModalFieldConfig:
                 that is used to extract the data corresponding to it.
             dim: The dimension to slice, default to 0.
             keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
+            keep_device_tensors: With `keep_on_cpu`, leave data that is already
+                on an accelerator there instead of copying it to the CPU.
 
         Example:
         ```
@@ -860,6 +889,7 @@ class MultiModalFieldConfig:
             slices,
             dim=dim,
             keep_on_cpu=keep_on_cpu,
+            keep_device_tensors=keep_device_tensors,
         )
 
     @staticmethod
@@ -868,6 +898,7 @@ class MultiModalFieldConfig:
         batch_size: int,
         *,
         keep_on_cpu: bool = False,
+        keep_device_tensors: bool = False,
     ):
         """Defines a field where an element in the batch is obtained by
         taking the entirety of the underlying data.
@@ -879,6 +910,8 @@ class MultiModalFieldConfig:
                 keyword argument.
             batch_size: The number of multi-modal items which share this data.
             keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
+            keep_device_tensors: With `keep_on_cpu`, leave data that is already
+                on an accelerator there instead of copying it to the CPU.
 
         Example:
         ```
@@ -900,6 +933,7 @@ class MultiModalFieldConfig:
             field=MultiModalSharedField(
                 batch_size=batch_size,
                 keep_on_cpu=keep_on_cpu,
+                keep_device_tensors=keep_device_tensors,
             ),
             modality=modality,
         )

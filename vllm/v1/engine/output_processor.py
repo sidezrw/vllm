@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.gpu_ipc_memory import MultiModalGPURequestLease
 from vllm.outputs import (
     STREAM_FINISHED,
     CompletionOutput,
@@ -607,6 +608,9 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(collect_stats)
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
+        # Frontend GPU memory held by GPU-resident multimodal inputs, released
+        # when the request finishes or is aborted.
+        self._mm_gpu_leases: dict[str, list[MultiModalGPURequestLease]] = {}
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
@@ -633,6 +637,20 @@ class OutputProcessor:
         for _, state in self.request_states.items():
             assert state.queue is not None
             state.queue.put(e)
+        for leases in self._mm_gpu_leases.values():
+            for lease in leases:
+                lease.release_all()
+        self._mm_gpu_leases.clear()
+
+    def _hold_mm_gpu_lease(
+        self, request_id: str, lease: MultiModalGPURequestLease
+    ) -> None:
+        lease.add_ref()
+        self._mm_gpu_leases.setdefault(request_id, []).append(lease)
+
+    def _release_mm_gpu_leases(self, request_id: str) -> None:
+        for lease in self._mm_gpu_leases.pop(request_id, ()):
+            lease.release_ref()
 
     def abort_requests(self, request_ids: Iterable[str], internal: bool) -> list[str]:
         """Abort a list of requests.
@@ -671,6 +689,7 @@ class OutputProcessor:
             req_state = self.request_states.pop(request_id, None)
             if req_state is not None:
                 self.lora_states.request_finished(request_id, req_state.lora_name)
+                self._release_mm_gpu_leases(request_id)
                 request_ids_to_abort.append(request_id)
                 # Produce final abort output.
                 if req_state.queue is not None and (
@@ -705,10 +724,13 @@ class OutputProcessor:
         parent_req: ParentRequest | None = None,
         request_index: int = 0,
         queue: RequestOutputCollector | None = None,
+        mm_gpu_lease: MultiModalGPURequestLease | None = None,
     ) -> None:
         request_id = request.request_id
         req_state = self.request_states.get(request_id)
         if req_state is not None:
+            if mm_gpu_lease is not None:
+                self._hold_mm_gpu_lease(request_id, mm_gpu_lease)
             self._update_streaming_request_state(req_state, request, prompt)
             return
 
@@ -723,6 +745,8 @@ class OutputProcessor:
             stream_interval=self.stream_interval,
         )
         self.request_states[request_id] = req_state
+        if mm_gpu_lease is not None:
+            self._hold_mm_gpu_lease(request_id, mm_gpu_lease)
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
 
@@ -953,6 +977,7 @@ class OutputProcessor:
     def _finish_request(self, req_state: RequestState) -> None:
         req_id = req_state.request_id
         self.request_states.pop(req_id)
+        self._release_mm_gpu_leases(req_id)
 
         internal_ids = self.external_req_ids[req_state.external_req_id]
         internal_ids.remove(req_id)

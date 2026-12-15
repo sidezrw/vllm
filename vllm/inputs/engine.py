@@ -164,6 +164,10 @@ class MultiModalInput(_InputOptions):
     mm_metadata_only: NotRequired[dict[str, set[int]]]
     """Per-modality item indices that carry layout metadata but no encoder input."""
 
+    _mm_gpu_request_lease: NotRequired[object]
+    """Frontend only: the `MultiModalGPURequestLease` for GPU-resident
+    multi-modal tensors. Popped by the engine client before serialization."""
+
 
 def mm_input(
     prompt_token_ids: list[int],

@@ -67,6 +67,9 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             # The decode device determines which device the decoded frames
             # (and thus the processor pipeline) live on; startup-only.
             runtime_kwargs.pop("device", None)
+            # GPU-resident frames need the startup config's IPC transport,
+            # frontend GPU budget and disabled processor cache.
+            runtime_kwargs.pop("keep_gpu_frames", None)
 
             # Block request-level selection of GPU video backends that
             # were not configured (and VRAM-reserved) at startup.

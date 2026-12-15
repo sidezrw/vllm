@@ -370,7 +370,14 @@ class MultiModalConfig:
     media_io_kwargs: dict[str, dict[str, Any]] = Field(default_factory=dict)
     """Additional args passed to process media inputs, keyed by modalities.
     For example, to set num_frames for video, set
-    `--media-io-kwargs '{"video": {"num_frames": 40} }'`"""
+    `--media-io-kwargs '{"video": {"num_frames": 40} }'`.
+
+    GPU-resident video decode keeps PyNvVideoCodec's decoded frames on the GPU
+    and hands them to the engine without a host round trip:
+    `--media-io-kwargs '{"video": {"backend": "pynvvideocodec",
+    "keep_gpu_frames": true}}'`. It requires `--mm-tensor-ipc torch_shm` and a
+    positive `--mm-ipc-gpu-memory-gb` budget, which bounds the frames held by
+    in-flight requests, and disables the multi-modal processor cache."""
     mm_processor_kwargs: dict[str, object] | None = None
     """Arguments to be forwarded to the model's processor for multi-modal data,
     e.g., image processor. Overrides for the multi-modal processor obtained
@@ -582,6 +589,9 @@ class MultiModalConfig:
                 "'mm_encoder_fp8_scale_save_path'."
             )
 
+        if self.keeps_gpu_video_frames():
+            self._validate_gpu_video_frames()
+
         # Validate file paths exist.
         if self.mm_encoder_fp8_scale_path is not None:
             scale_path = Path(self.mm_encoder_fp8_scale_path)
@@ -789,6 +799,44 @@ class MultiModalConfig:
                     )
                 merged[key] = False
         return merged
+
+    def keeps_gpu_video_frames(self) -> bool:
+        """Whether decoded video frames stay on the GPU (`keep_gpu_frames`)."""
+        return bool(self.media_io_kwargs.get("video", {}).get("keep_gpu_frames"))
+
+    def _validate_gpu_video_frames(self) -> None:
+        from vllm.multimodal.video_decoders import PYNVVIDEOCODEC_VIDEO_BACKEND
+        from vllm.platforms import current_platform
+
+        video_kwargs = self.media_io_kwargs.get("video", {})
+        if not isinstance(video_kwargs.get("keep_gpu_frames"), bool):
+            raise ValueError(
+                "media_io_kwargs['video']['keep_gpu_frames'] must be a boolean."
+            )
+        video_loader_backend = (
+            video_kwargs.get("video_backend") or envs.VLLM_VIDEO_LOADER_BACKEND
+        )
+        codec_backend = video_kwargs.get("backend")
+        if PYNVVIDEOCODEC_VIDEO_BACKEND not in (codec_backend, video_loader_backend):
+            raise ValueError(
+                "media_io_kwargs['video']['keep_gpu_frames'] requires "
+                f"media_io_kwargs['video']['backend']='{PYNVVIDEOCODEC_VIDEO_BACKEND}'."
+            )
+        if not current_platform.is_cuda():
+            raise ValueError(
+                "media_io_kwargs['video']['keep_gpu_frames'] is only supported on CUDA."
+            )
+        if self.mm_tensor_ipc != "torch_shm":
+            raise ValueError(
+                "media_io_kwargs['video']['keep_gpu_frames'] requires "
+                "--mm-tensor-ipc torch_shm to hand CUDA tensors to the engine."
+            )
+        if self.mm_ipc_gpu_memory_gb <= 0:
+            raise ValueError(
+                "media_io_kwargs['video']['keep_gpu_frames'] requires a positive "
+                "--mm-ipc-gpu-memory-gb budget for the frames of in-flight "
+                "requests."
+            )
 
     def use_gpu_video_backend(self) -> bool:
         """Return whether the configured video loader or codec uses the GPU."""

@@ -30,6 +30,9 @@ _BACKEND_OPTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_width": None,
         "max_height": None,
         "keyframe_sampling": None,
+        # Keep the decoded frames on the GPU as a CUDA uint8 NHWC tensor; see
+        # `MultiModalConfig.media_io_kwargs`.
+        "keep_gpu_frames": False,
     },
     "deepstream": {
         "pool_size": None,
