@@ -51,6 +51,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Transient device memory of an HF video processor running on the GPU, relative
+# to the uint8 frames it is given: measured 9.4-14.4x for Qwen3VLVideoProcessor
+# (fp32 working copies at the source and the target resolution), 32-64 frames at
+# 720p-1080p. Leased with the frames, so preprocessing is admitted at decode time.
+GPU_PREPROCESS_HEADROOM = 12.0
+
 MM_GPU_REQUEST_LEASE_KEY = "_mm_gpu_request_lease"
 """Key of a rendered input's `MultiModalGPURequestLease`. Frontend only: the
 engine client pops it before the input becomes an `EngineCoreRequest`."""
@@ -98,10 +104,15 @@ class MultiModalGPUMemoryPool:
     typically called from the renderer's multimodal executor threads.
     """
 
-    def __init__(self, total_bytes: int):
+    def __init__(self, total_bytes: int, preprocess_headroom: float = 0.0):
         if total_bytes <= 0:
             raise ValueError(f"total_bytes must be positive, got {total_bytes}")
+        if preprocess_headroom < 0:
+            raise ValueError("preprocess_headroom must be non-negative")
         self._total_bytes = total_bytes
+        # Extra bytes per byte of GPU-resident frames, held from decode until
+        # the renderer has processed them (an on-device processor's transient).
+        self.preprocess_headroom = preprocess_headroom
         self._available = total_bytes
         self._cond = threading.Condition()
         self._next_lease_id = 0
@@ -194,6 +205,7 @@ def get_mm_gpu_ipc_pool() -> MultiModalGPUMemoryPool | None:
 def maybe_init_mm_gpu_ipc_pool(
     mm_ipc_gpu_memory_gb: float,
     api_process_count: int = 1,
+    preprocess_headroom: float = 0.0,
 ) -> MultiModalGPUMemoryPool | None:
     """Create and install the global pool from the configured GiB budget.
 
@@ -207,7 +219,7 @@ def maybe_init_mm_gpu_ipc_pool(
     if api_process_count <= 0:
         raise ValueError(f"api_process_count must be positive, got {api_process_count}")
     total_bytes = int(mm_ipc_gpu_memory_gb * GiB_bytes) // api_process_count
-    pool = MultiModalGPUMemoryPool(total_bytes)
+    pool = MultiModalGPUMemoryPool(total_bytes, preprocess_headroom)
     set_mm_gpu_ipc_pool(pool)
     logger.info(
         "Initialized multimodal GPU IPC memory pool with %d bytes for this API "

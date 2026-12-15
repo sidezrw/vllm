@@ -698,6 +698,18 @@ class MultiModalConfig:
         if device_type != accelerator:
             return
 
+        if self.keeps_gpu_video_frames():
+            # GPU-resident frames lease the frontend's device memory from the
+            # --mm-ipc-gpu-memory-gb budget, which the engine carves out of its
+            # KV cache, including the processor's transient memory
+            # (see vllm.multimodal.gpu_ipc_memory).
+            logger.info_once(
+                "Running the multi-modal processor on %s next to the language "
+                "model: its GPU memory is leased from --mm-ipc-gpu-memory-gb "
+                "(keep_gpu_frames). Its kernels share the device with the model.",
+                device_type,
+            )
+            return
         if ec_config is None or not ec_config.is_encode_only:
             raise ValueError(
                 f"Cannot run the multi-modal processor on {device_type!r}: this "
@@ -799,6 +811,15 @@ class MultiModalConfig:
                     )
                 merged[key] = False
         return merged
+
+    def runs_processor_on_accelerator(self) -> bool:
+        """Whether `mm_processor_kwargs["device"]` names this platform's accelerator."""
+        from vllm.platforms import current_platform
+
+        accelerator = current_platform.device_type
+        return accelerator not in ("", "cpu") and (
+            self.get_mm_processor_device_type() == accelerator
+        )
 
     def keeps_gpu_video_frames(self) -> bool:
         """Whether decoded video frames stay on the GPU (`keep_gpu_frames`)."""

@@ -715,13 +715,32 @@ class PyNvVideoCodecVideoBackendMixin:
         # two more batch-sized buffers while a batch is converted and copied.
         batch_frames = min(len(frame_idx), PYNVVIDEOCODEC_DECODE_BATCH_SIZE)
         transient_bytes = (_PYNVVC_LEASE_MULTIPLIER - 1) * batch_frames * frame_bytes
-        lease = pool.acquire(len(frame_idx) * frame_bytes + transient_bytes)
+        # Until the renderer has processed them, the frames also hold the
+        # processor's transient memory if it runs on the GPU: admitted here, in
+        # the request's only blocking acquire.
+        headroom = 1.0 + pool.preprocess_headroom
+        decode_bytes = len(frame_idx) * frame_bytes + transient_bytes
+        # The headroom never makes a request inadmissible: at worst it runs alone.
+        lease = pool.acquire(
+            max(
+                decode_bytes,
+                min(int(len(frame_idx) * frame_bytes * headroom), pool.total_bytes),
+            )
+        )
         try:
             frames = cls._decode_to_device(data, frame_idx, nvc, max_width, max_height)
             if frames is None:
                 lease.release()
                 return torch.empty((0, 0, 0, 3), dtype=torch.uint8, device=device)
-            lease.resize(frames.untyped_storage().nbytes())
+            lease.resize(
+                max(
+                    frames.untyped_storage().nbytes(),
+                    min(
+                        int(frames.untyped_storage().nbytes() * headroom),
+                        pool.total_bytes,
+                    ),
+                )
+            )
         except BaseException:
             lease.release()
             raise

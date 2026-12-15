@@ -513,3 +513,76 @@ def test_output_processor_releases_leases_on_engine_error():
     )
     output_processor.propagate_error(RuntimeError("engine dead"))
     assert pool.available_bytes == 1000
+
+
+# ---------------------------------------------------------------------------
+# On-device HF processors (Qwen family): allowed only with GPU-resident frames,
+# and their transient memory is admitted with the frames
+# ---------------------------------------------------------------------------
+
+
+@requires_cuda
+def test_device_processor_allowed_with_gpu_video_frames():
+    config = _gpu_video_config(mm_processor_kwargs={"device": "cuda"})
+    assert config.runs_processor_on_accelerator()
+    config.validate_mm_processor_device(None)
+
+
+@requires_cuda
+def test_device_processor_still_rejected_without_gpu_video_frames():
+    config = MultiModalConfig(mm_processor_kwargs={"device": "cuda"})
+    with pytest.raises(ValueError, match="also runs the language model"):
+        config.validate_mm_processor_device(None)
+
+
+@requires_cuda
+@pytest.mark.parametrize("headroom", [0.0, 12.0])
+def test_decode_gpu_resident_admits_preprocessing_headroom(headroom):
+    from vllm.multimodal.video_decoders.pynvvideocodec import (
+        PyNvVideoCodecVideoBackendMixin as Mixin,
+    )
+
+    pool = MultiModalGPUMemoryPool(1 << 30, preprocess_headroom=headroom)
+    set_mm_gpu_ipc_pool(pool)
+
+    def fake_decode(cls, data, frame_idx, nvc, max_width, max_height):
+        return torch.zeros((len(frame_idx), 8, 8, 3), dtype=torch.uint8, device="cuda")
+
+    try:
+        with patch.object(Mixin, "_decode_to_device", classmethod(fake_decode)):
+            frames = Mixin._decode_gpu_resident(
+                b"", list(range(5)), None, 8, 8, frame_bytes=192
+            )
+        lease = take_gpu_frames_lease(frames)
+        assert lease is not None
+        # Held until the renderer resizes it to the processed tensors.
+        assert lease.nbytes == int(frames.nbytes * (1 + headroom))
+        lease.release()
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+
+@requires_cuda
+def test_decode_gpu_resident_headroom_clamped_to_pool():
+    from vllm.multimodal.video_decoders.pynvvideocodec import (
+        PyNvVideoCodecVideoBackendMixin as Mixin,
+    )
+
+    frame_bytes = 8 * 8 * 3
+    # Frames fit, frames + headroom do not: the request is admitted alone.
+    pool = MultiModalGPUMemoryPool(20 * frame_bytes, preprocess_headroom=12.0)
+    set_mm_gpu_ipc_pool(pool)
+
+    def fake_decode(cls, data, frame_idx, nvc, max_width, max_height):
+        return torch.zeros((len(frame_idx), 8, 8, 3), dtype=torch.uint8, device="cuda")
+
+    try:
+        with patch.object(Mixin, "_decode_to_device", classmethod(fake_decode)):
+            frames = Mixin._decode_gpu_resident(
+                b"", list(range(5)), None, 8, 8, frame_bytes=frame_bytes
+            )
+        lease = take_gpu_frames_lease(frames)
+        assert lease is not None and lease.nbytes == pool.total_bytes
+        lease.release()
+    finally:
+        set_mm_gpu_ipc_pool(None)

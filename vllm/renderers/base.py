@@ -40,6 +40,7 @@ from vllm.multimodal.cache import (
     processor_only_cache_from_config,
 )
 from vllm.multimodal.gpu_ipc_memory import (
+    GPU_PREPROCESS_HEADROOM,
     MM_GPU_REQUEST_LEASE_KEY,
     MultiModalGPURequestLease,
     iter_cuda_tensors,
@@ -219,6 +220,12 @@ class BaseRenderer(ABC, Generic[_T]):
                 maybe_init_mm_gpu_ipc_pool(
                     mm_config.mm_ipc_gpu_memory_gb,
                     config.parallel_config._api_process_count,
+                    preprocess_headroom=(
+                        GPU_PREPROCESS_HEADROOM
+                        if mm_config.keeps_gpu_video_frames()
+                        and mm_config.runs_processor_on_accelerator()
+                        else 0.0
+                    ),
                 )
 
             with set_default_torch_num_threads():
